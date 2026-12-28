@@ -19,7 +19,6 @@ import webbrowser
 from pathlib import Path
 
 MC_VERSION = "1.21.11"
-FABRIC_PAGE = "https://fabricmc.net/use/installer/"
 FABRIC_API_PAGE = "https://modrinth.com/mod/fabric-api"
 MOJANG_PROFILE = "https://api.mojang.com/users/profiles/minecraft/{}"
 STORE_APP = "shell:AppsFolder\\Microsoft.4297127D64EC6_8wekyb3d8bbwe!Minecraft"
@@ -33,6 +32,15 @@ def mc_dir() -> Path:
     return appdata() / ".minecraft"
 
 
+def game_dir() -> Path:
+    # Папка игры из настроек: мод кладётся в её подпапку mods.
+    return Path(load_config().get("game_dir") or mc_dir())
+
+
+def mods_dir() -> Path:
+    return game_dir() / "mods"
+
+
 def config_file() -> Path:
     return appdata() / "LightVisual" / "config.json"
 
@@ -44,7 +52,7 @@ def load_config() -> dict:
         return {}
 
 
-def save_config(**changes: str) -> None:
+def save_config(**changes: object) -> None:
     data = load_config()
     data.update(changes)
     config_file().parent.mkdir(parents=True, exist_ok=True)
@@ -63,7 +71,7 @@ def install_mod() -> tuple[bool, str]:
     if src is None:
         return False, "В этой сборке нет мода. Собери exe через GitHub Actions."
     try:
-        mods = mc_dir() / "mods"
+        mods = mods_dir()
         mods.mkdir(parents=True, exist_ok=True)
         for old in mods.glob("NeonSkins*.jar"):
             old.unlink()
@@ -82,8 +90,78 @@ def fabric_installed() -> bool:
 
 
 def fabric_api_installed() -> bool:
-    mods = mc_dir() / "mods"
+    mods = mods_dir()
     return mods.is_dir() and any(mods.glob("fabric-api*.jar"))
+
+
+def apply_settings() -> str:
+    """Пишет память и папку игры в профиль Fabric официального лаунчера."""
+    path = mc_dir() / "launcher_profiles.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        found = [p for p in data.get("profiles", {}).values()
+                 if str(p.get("lastVersionId", "")).startswith("fabric-loader-")
+                 and str(p.get("lastVersionId", "")).endswith("-" + MC_VERSION)]
+        if not found:
+            return "Профиль Fabric не найден. Сначала установи Fabric."
+        ram = int(load_config().get("ram", 4))
+        for profile in found:
+            # Меняем только объём памяти, остальные аргументы Java сохраняем.
+            args = [a for a in str(profile.get("javaArgs", "")).split() if not a.startswith("-Xmx")
+                    and not a.startswith("-Xms")]
+            profile["javaArgs"] = " ".join([f"-Xmx{ram}G", *args])
+            profile["gameDir"] = str(game_dir())
+        shutil.copy2(path, path.with_name(path.name + ".bak"))
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except (OSError, ValueError):
+        return "Не получилось изменить профиль. Запусти Minecraft Launcher один раз и закрой."
+    return f"Настройки применены: {ram} ГБ памяти."
+
+
+def fetch(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "LightVisual"})
+    with urllib.request.urlopen(request, timeout=60) as r:
+        return r.read()
+
+
+def install_fabric() -> str:
+    """Ставит Fabric для MC_VERSION; Fabric API и мод кладёт в выбранную папку игры."""
+    profiles = mc_dir() / "launcher_profiles.json"
+    if not profiles.is_file():
+        return "Сначала запусти Minecraft Launcher один раз и закрой его."
+    try:
+        base = f"https://meta.fabricmc.net/v2/versions/loader/{MC_VERSION}"
+        loaders = json.loads(fetch(base))
+        loader = next((x for x in loaders if x["loader"].get("stable")), loaders[0])["loader"]["version"]
+        version = json.loads(fetch(f"{base}/{loader}/profile/json"))
+        # Описание версии лаунчер ищет только в .minecraft, оно весит несколько КБ.
+        target = mc_dir() / "versions" / version["id"]
+        target.mkdir(parents=True, exist_ok=True)
+        (target / (version["id"] + ".json")).write_text(json.dumps(version), encoding="utf-8")
+
+        query = urllib.parse.urlencode({"game_versions": json.dumps([MC_VERSION]),
+                                        "loaders": json.dumps(["fabric"])})
+        newest = json.loads(fetch(f"https://api.modrinth.com/v2/project/fabric-api/version?{query}"))[0]
+        file = next((f for f in newest["files"] if f.get("primary")), newest["files"][0])
+        content = fetch(file["url"])
+        mods = mods_dir()
+        mods.mkdir(parents=True, exist_ok=True)
+        for old in mods.glob("fabric-api*.jar"):
+            old.unlink()
+        (mods / file["filename"]).write_bytes(content)
+
+        data = json.loads(profiles.read_text(encoding="utf-8"))
+        data.setdefault("profiles", {})["light-visual"] = {
+            "name": "Light Visual", "type": "custom",
+            "lastVersionId": version["id"], "gameDir": str(game_dir())}
+        profiles.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except (OSError, ValueError, KeyError, IndexError):
+        return "Не получилось скачать или записать Fabric. Проверь интернет и место на диске."
+    applied = apply_settings()
+    if not applied.startswith("Настройки применены"):
+        return applied
+    ok, message = install_mod()
+    return "Fabric, Fabric API и визуал установлены." if ok else message
 
 
 def find_launcher() -> Path | None:
@@ -128,7 +206,7 @@ def check_nick(nick: str) -> str:
 
 
 def open_mods_folder() -> None:
-    folder = mc_dir() / "mods"
+    folder = mods_dir()
     folder.mkdir(parents=True, exist_ok=True)
     if sys.platform == "win32":
         os.startfile(str(folder))
@@ -166,7 +244,7 @@ def run_gui() -> None:
 
     root = tk.Tk()
     root.title("Light Visual")
-    root.geometry("560x340")
+    root.geometry("560x380")
     root.resizable(False, False)
     root.configure(bg=BG)
 
@@ -200,7 +278,7 @@ def run_gui() -> None:
 
     tk.Label(side, text="LIGHT VISUAL", bg=SIDE, fg=ACCENT,
              font=("Segoe UI", 12, "bold")).pack(pady=(18, 14))
-    for name in ("Персонаж", "Визуал"):
+    for name in ("Персонаж", "Визуал", "Настройки"):
         tabs[name] = tk.Button(side, text=name, command=lambda n=name: show(n), bg=SIDE, fg=GREY,
                                activebackground=SIDE, activeforeground=ACCENT, relief="flat", bd=0,
                                font=("Segoe UI", 11), anchor="w", padx=14, pady=4, cursor="hand2")
@@ -250,6 +328,10 @@ def run_gui() -> None:
         if not ok:
             say(msg)
             return
+        applied = apply_settings()
+        if not applied.startswith("Настройки применены") and fabric_installed():
+            say(applied)
+            return
         if not start_launcher():
             say("Не нашёл Minecraft Launcher. Укажи его кнопкой «Указать лаунчер».")
             return
@@ -264,6 +346,21 @@ def run_gui() -> None:
             save_config(launcher=path)
             say("Лаунчер сохранён")
 
+    def setup_fabric() -> None:
+        path = filedialog.askdirectory(title="Выбери диск и папку для игры")
+        if not path:
+            return
+        chosen = Path(path)
+        if chosen.name.lower() == "mods":
+            chosen = chosen.parent
+        # Отдельная подпапка, чтобы файлы не рассыпались по корню диска.
+        if chosen.parent == chosen:
+            chosen = chosen / "LightVisual"
+        save_config(game_dir=str(chosen))
+        folder.set(str(chosen))
+        say("Скачиваю Fabric...")
+        run_in_background(install_fabric, lambda text: (say(text), refresh()), root)
+
     p2 = tk.Frame(body, bg=BG)
     pages["Визуал"] = p2
     tk.Label(p2, text="Визуал", bg=BG, fg=TEXT, font=("Segoe UI", 15, "bold")).pack(anchor="w")
@@ -274,7 +371,7 @@ def run_gui() -> None:
     actions = [
         ("Установить визуал", install, False),
         ("Запустить визуал", play, True),
-        ("Установить Fabric", lambda: webbrowser.open(FABRIC_PAGE), False),
+        ("Установить Fabric", setup_fabric, False),
         ("Fabric API", lambda: webbrowser.open(FABRIC_API_PAGE), False),
         ("Папка mods", open_mods_folder, False),
         ("Указать лаунчер", pick_launcher, False),
@@ -286,6 +383,35 @@ def run_gui() -> None:
 
     tk.Label(p2, text="Файлы игры скачивает официальный Minecraft Launcher.\nНужен аккаунт с лицензией.",
              bg=BG, fg=GREY, font=("Segoe UI", 9), justify="left").pack(anchor="w", pady=(14, 0))
+
+    # Страница «Настройки»
+    folder = tk.StringVar(value=str(game_dir()))
+    ram = tk.IntVar(value=int(load_config().get("ram", 4)))
+
+    def pick_folder() -> None:
+        path = filedialog.askdirectory(title="Папка игры (мод попадёт в подпапку mods)")
+        if path:
+            chosen = Path(path)
+            if chosen.name.lower() == "mods":
+                chosen = chosen.parent
+            folder.set(str(chosen))
+
+    def save_settings() -> None:
+        save_config(game_dir=folder.get(), ram=ram.get())
+        say(apply_settings())
+        refresh()
+
+    p3 = tk.Frame(body, bg=BG)
+    pages["Настройки"] = p3
+    tk.Label(p3, text="Настройки", bg=BG, fg=TEXT, font=("Segoe UI", 15, "bold")).pack(anchor="w")
+    tk.Label(p3, text="Папка игры (мод будет в mods)", bg=BG, fg=GREY, font=UI).pack(anchor="w", pady=(10, 4))
+    tk.Label(p3, textvariable=folder, bg=CARD, fg=TEXT, font=("Segoe UI", 9), anchor="w",
+             wraplength=350, justify="left", padx=8, pady=5).pack(fill="x")
+    button(p3, "Выбрать папку", pick_folder).pack(anchor="w", pady=6)
+    tk.Label(p3, text="Оперативная память, ГБ", bg=BG, fg=GREY, font=UI).pack(anchor="w")
+    tk.Scale(p3, from_=2, to=16, orient="horizontal", variable=ram, bg=BG, fg=TEXT, troughcolor=CARD,
+             activebackground=ACCENT, highlightthickness=0, bd=0).pack(fill="x")
+    button(p3, "Сохранить", save_settings, True).pack(anchor="w", pady=(8, 0))
 
     for page in pages.values():
         page.place(x=0, y=0, relwidth=1, relheight=1)
