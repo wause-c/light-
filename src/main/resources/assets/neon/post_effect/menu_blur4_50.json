@@ -1,0 +1,105 @@
+{
+ "targets": {
+  "orig": {},
+  "a": {},
+  "b": {}
+ },
+ "passes": [
+  {
+   "vertex_shader": "minecraft:core/screenquad",
+   "fragment_shader": "neon:post/copy",
+   "inputs": [
+    {
+     "sampler_name": "In",
+     "target": "minecraft:main",
+     "bilinear": true
+    }
+   ],
+   "output": "orig"
+  },
+  {
+   "vertex_shader": "minecraft:core/screenquad",
+   "fragment_shader": "neon:post/gauss",
+   "inputs": [
+    {
+     "sampler_name": "In",
+     "target": "minecraft:main",
+     "bilinear": true
+    }
+   ],
+   "output": "a",
+   "uniforms": {
+    "BlurConfig": [
+     {
+      "name": "BlurDir",
+      "type": "vec2",
+      "value": [
+       1.0,
+       0.0
+      ]
+     },
+     {
+      "name": "Radius",
+      "type": "float",
+      "value": 24.0
+     }
+    ]
+   }
+  },
+  {
+   "vertex_shader": "minecraft:core/screenquad",
+   "fragment_shader": "neon:post/gauss",
+   "inputs": [
+    {
+     "sampler_name": "In",
+     "target": "a",
+     "bilinear": true
+    }
+   ],
+   "output": "b",
+   "uniforms": {
+    "BlurConfig": [
+     {
+      "name": "BlurDir",
+      "type": "vec2",
+      "value": [
+       0.0,
+       1.0
+      ]
+     },
+     {
+      "name": "Radius",
+      "type": "float",
+      "value": 24.0
+     }
+    ]
+   }
+  },
+  {
+   "vertex_shader": "minecraft:core/screenquad",
+   "fragment_shader": "neon:post/mask",
+   "inputs": [
+    {
+     "sampler_name": "In",
+     "target": "b",
+     "bilinear": true
+    },
+    {
+     "sampler_name": "Orig",
+     "target": "orig",
+     "bilinear": true
+    }
+   ],
+   "output": "minecraft:main",
+   "uniforms": {
+    "MaskConfig": [
+     {
+      "name": "Scale",
+      "type": "float",
+      "value": 4.0
+     }
+    ]
+   }
+  }
+ ]
+}
